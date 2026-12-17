@@ -4,6 +4,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteContinuousSeekTest {
+    @Test fun quickTapsAccumulateBeforeACompletedSeek() {
+        val seek = RemoteSeekState()
+        // The decoder can still report the old position for every input.
+        assertEquals(110_000L, seek.step(10_000, 100_000, 600_000))
+        assertEquals(120_000L, seek.step(10_000, 100_000, 600_000))
+        assertEquals(130_000L, seek.step(10_000, 100_000, 600_000))
+        assertEquals(130_000L, seek.finish(600_000))
+        assertNull(seek.finish(600_000))
+    }
+
+    @Test fun quickReverseAndCancelRespectPendingTarget() {
+        val seek = RemoteSeekState()
+        seek.step(10_000, 100_000, 600_000)
+        assertEquals(100_000L, seek.step(-10_000, 100_000, 600_000))
+        seek.cancel()
+        assertNull(seek.finish(600_000))
+        assertEquals(90_000L, seek.step(-10_000, 100_000, 600_000))
+    }
+
+    @Test fun pendingTapBecomesTheBaseForAContinuedHold() {
+        val seek = RemoteSeekState()
+        seek.step(10_000, 100_000, 600_000)
+        assertEquals(120_000L, seek.hold(10_000, 100_000, 600_000, 0))
+        assertEquals(121_000L, seek.advanceHold(50, 600_000))
+        assertEquals(121_000L, seek.finish(600_000))
+    }
+
     @Test fun holdAdvancesInSmallTimeBasedSteps() {
         val seek = RemoteSeekState()
         assertEquals(110_000L, seek.hold(10_000, 100_000, 600_000, 0))

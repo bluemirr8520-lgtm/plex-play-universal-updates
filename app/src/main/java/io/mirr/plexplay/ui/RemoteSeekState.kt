@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
 internal const val RemoteSeekIdleMs = 600L
+internal const val RemoteSeekTapCoalesceMs = 200L
 internal const val RemoteSeekFrameMs = 50L
 internal const val RemoteSeekSpeed = 20L
 

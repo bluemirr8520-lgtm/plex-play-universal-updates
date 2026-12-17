@@ -457,6 +457,7 @@ fun VlcPlayerScreen(
     var leftLongPressSeeking by remember { mutableStateOf(false) }
     var rightLongPressSeeking by remember { mutableStateOf(false) }
     val remoteSeek = remember(source.playbackId, source.url, rendererRevision) { RemoteSeekState() }
+    val remoteSeekAnchor = remember(remoteSeek) { RemoteSeekAnchor() }
     val remoteSeekInput = remember(remoteSeek) { RemoteSeekKeyInput() }
     var confirmLongPressConsumed by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
@@ -778,15 +779,34 @@ fun VlcPlayerScreen(
         gestureFeedbackRevision++
     }
 
+    fun remoteSeekDuration(): Long = mediaPlayer?.length?.takeIf { it > 0L } ?: source.durationMs
+
+    fun progressPosition(): Long = remoteSeekAnchor.baseOrFallback(
+        mediaPlayer?.time, positionMs, android.os.SystemClock.uptimeMillis(), isBuffering,
+    )
+
+    fun commitRemoteSeek(): Long? {
+        val player = mediaPlayer ?: run { remoteSeek.cancel(); return null }
+        val target = remoteSeek.finish(remoteSeekDuration()) ?: return null
+        remoteSeekAnchor.issued(target, android.os.SystemClock.uptimeMillis())
+        player.setTime(target, true)
+        positionMs = target
+        seekPreview = target.toFloat()
+        controlsVisible = true
+        showGestureFeedback("이동 ${formatVlcTime(target)}")
+        return target
+    }
+
     fun cancelRemoteSeek(resetInput: Boolean = true) {
         remoteSeek.cancel()
         if (resetInput) remoteSeekInput.reset()
         leftLongPressSeeking = false
         rightLongPressSeeking = false
     }
-    val latestCancelRemoteSeek by rememberUpdatedState({ cancelRemoteSeek(resetInput = false) })
+    val latestCancelRemoteSeek by rememberUpdatedState({ remoteSeekAnchor.clear(); cancelRemoteSeek(resetInput = false) })
 
     fun openSettings(page: VlcSettingsPage = VlcSettingsPage.MAIN) {
+        commitRemoteSeek()
         cancelRemoteSeek()
         audioRouteRevision++
         controlsVisible = false
@@ -821,26 +841,15 @@ fun VlcPlayerScreen(
         videoLayout?.let { applyVlcVideoAppearance(it, normalized) }
     }
 
-    fun remoteSeekDuration(): Long = mediaPlayer?.length?.takeIf { it > 0L } ?: source.durationMs
-
-    fun commitRemoteSeek() {
-        val player = mediaPlayer ?: run { remoteSeek.cancel(); return }
-        val target = remoteSeek.finish(remoteSeekDuration()) ?: return
-        player.setTime(target, true)
-        positionMs = target
-        seekPreview = target.toFloat()
-        controlsVisible = true
-        showGestureFeedback("이동 ${formatVlcTime(target)}")
-    }
-
     fun seekBy(deltaMs: Long, deferred: Boolean = false) {
         val player = mediaPlayer ?: return
-        val clock = player.time.takeIf { it > 0L } ?: positionMs
+        val now = android.os.SystemClock.uptimeMillis()
+        val clock = remoteSeekAnchor.baseOrFallback(player.time, positionMs, now, isBuffering)
         val target = if (deferred) {
-            remoteSeek.hold(deltaMs, clock, remoteSeekDuration(), android.os.SystemClock.uptimeMillis())
+            remoteSeek.hold(deltaMs, clock, remoteSeekDuration(), now)
         } else remoteSeek.step(deltaMs, clock, remoteSeekDuration())
         if (target == null) return
-        if (!deferred) commitRemoteSeek()
+        updateRemoteSeekPreview(transportView, target, formatVlcTime(target))
         controlsVisible = true
         showGestureFeedback(
             if (deferred) "이동 ${formatVlcTime(target)}"
@@ -850,7 +859,7 @@ fun VlcPlayerScreen(
 
     LaunchedEffect(remoteSeek, remoteSeek.isHolding, remoteSeek.revision) {
         if (!remoteSeek.isHolding && remoteSeek.previewMs != null) {
-            delay(RemoteSeekIdleMs)
+            delay(RemoteSeekTapCoalesceMs)
             commitRemoteSeek()
         }
     }
@@ -873,9 +882,11 @@ fun VlcPlayerScreen(
     DisposableEffect(remoteSeek) { onDispose { remoteSeek.cancel() } }
 
     fun togglePlayback() {
+        val wasPlaying = isPlaying || mediaPlayer?.isPlaying == true
+        commitRemoteSeek()
         cancelRemoteSeek()
         val player = mediaPlayer ?: return
-        if (player.isPlaying) player.pause() else player.play()
+        if (wasPlaying) player.pause() else player.play()
         controlsVisible = true
     }
 
@@ -917,11 +928,13 @@ fun VlcPlayerScreen(
     val transportCallbacks by rememberUpdatedState(
         Triple<(Boolean) -> Unit, (Long) -> Unit, (Boolean) -> Unit>(
             { play ->
+                commitRemoteSeek()
                 cancelRemoteSeek()
                 controlsInteractionRevision++
                 if (play) mediaPlayer?.play() else mediaPlayer?.pause()
             },
             { target ->
+                remoteSeekAnchor.clear()
                 cancelRemoteSeek()
                 controlsInteractionRevision++
                 mediaPlayer?.setTime(target, true)
@@ -929,9 +942,10 @@ fun VlcPlayerScreen(
                 seekPreview = target.toFloat()
             },
             { next ->
+                val position = commitRemoteSeek() ?: progressPosition()
                 cancelRemoteSeek()
                 controlsInteractionRevision++
-                if (next) onPlayNext(positionMs) else onPlayPrevious(positionMs)
+                if (next) onPlayNext(position) else onPlayPrevious(position)
             },
         ),
     )
@@ -1256,10 +1270,12 @@ fun VlcPlayerScreen(
                             }
                         }
                         MediaPlayer.Event.EncounteredError -> {
+                            val resumeAt = remoteSeek.previewMs ?: remoteSeekAnchor.baseOrFallback(
+                                player.time, positionMs, android.os.SystemClock.uptimeMillis(), isBuffering,
+                            )
                             cancelRemoteSeek()
                             isPlaying = false
                             if (!restartingPlayback) {
-                                val resumeAt = player.time.coerceAtLeast(positionMs).coerceAtLeast(0L)
                                 if (appliedAudioPassthrough && !audioPassthroughFailed) {
                                     // Retry this source once as PCM, without changing saved mode.
                                     audioPassthroughFailed = true
@@ -1298,9 +1314,10 @@ fun VlcPlayerScreen(
                 disposed = true
                 restartGeneration++
                 runCatching { player.setEventListener(null) }
-                restorePositionMs = runCatching { player.time }
-                    .getOrDefault(positionMs)
-                    .coerceAtLeast(positionMs)
+                restorePositionMs = remoteSeekAnchor.baseOrFallback(
+                    runCatching { player.time }.getOrNull(), positionMs,
+                    android.os.SystemClock.uptimeMillis(), isBuffering,
+                )
                 if (!completed) runCatching { latestOnProgress(source, restorePositionMs, "stopped") }
                 mediaPlayer = null
                 runCatching { player.stop() }
@@ -1443,8 +1460,8 @@ fun VlcPlayerScreen(
             mediaPlayer?.let { player ->
                 latestOnProgress(
                     source,
-                    player.time.coerceAtLeast(0L),
-                    if (player.isPlaying) "playing" else "paused",
+                    remoteSeekAnchor.baseOrFallback(player.time, positionMs, android.os.SystemClock.uptimeMillis(), isBuffering),
+                    if (isPlaying || player.isPlaying) "playing" else "paused",
                 )
             }
         }
@@ -1489,6 +1506,7 @@ fun VlcPlayerScreen(
 
     BackHandler {
         if (settingsVisible) navigateBackFromSettings() else {
+            commitRemoteSeek()
             cancelRemoteSeek()
             onClose()
         }
@@ -1517,7 +1535,7 @@ fun VlcPlayerScreen(
             AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS, AndroidKeyEvent.KEYCODE_CHANNEL_DOWN,
         )
         if (heldDirectionReleased || mediaSeekReleased) {
-            commitRemoteSeek()
+            if (remoteSeek.isHolding) commitRemoteSeek()
             leftLongPressSeeking = false
             rightLongPressSeeking = false
             return true
@@ -1600,6 +1618,7 @@ fun VlcPlayerScreen(
 
             AndroidKeyEvent.KEYCODE_MEDIA_PLAY -> {
                 if (isDown && nativeEvent.repeatCount == 0) {
+                    commitRemoteSeek()
                     cancelRemoteSeek()
                     mediaPlayer?.play()
                 }
@@ -1608,6 +1627,7 @@ fun VlcPlayerScreen(
 
             AndroidKeyEvent.KEYCODE_MEDIA_PAUSE -> {
                 if (isDown && nativeEvent.repeatCount == 0) {
+                    commitRemoteSeek()
                     cancelRemoteSeek()
                     mediaPlayer?.pause()
                 }
@@ -1656,8 +1676,9 @@ fun VlcPlayerScreen(
             AndroidKeyEvent.KEYCODE_CHANNEL_DOWN,
             -> {
                 if (isDown && nativeEvent.repeatCount == 0 && hasPreviousPlayback) {
+                    val position = commitRemoteSeek() ?: progressPosition()
                     cancelRemoteSeek()
-                    onPlayPrevious(positionMs)
+                    onPlayPrevious(position)
                     showGestureFeedback("이전화")
                 } else if (isDown) {
                     seekBy(-10_000L, deferred = nativeEvent.repeatCount > 0)
@@ -1670,8 +1691,9 @@ fun VlcPlayerScreen(
             -> {
                 if (isDown && nativeEvent.repeatCount == 0) {
                     if (hasNextPlayback) {
+                        val position = commitRemoteSeek() ?: progressPosition()
                         cancelRemoteSeek()
-                        onPlayNext(positionMs)
+                        onPlayNext(position)
                         showGestureFeedback("다음화")
                     } else {
                         showGestureFeedback("다음 영상이 없습니다")
@@ -1710,9 +1732,9 @@ fun VlcPlayerScreen(
 
             AndroidKeyEvent.KEYCODE_MEDIA_STOP -> {
                 if (isDown && nativeEvent.repeatCount == 0) {
+                    commitRemoteSeek()
                     cancelRemoteSeek()
                     mediaPlayer?.pause()
-                    onProgress(source, positionMs, "stopped")
                     onClose()
                 }
                 true
@@ -1801,6 +1823,7 @@ fun VlcPlayerScreen(
                 var seekTarget = 0L
                 detectDragGestures(
                     onDragStart = { offset ->
+                        remoteSeekAnchor.clear()
                         cancelRemoteSeek()
                         startX = offset.x
                         startY = offset.y
@@ -2032,8 +2055,9 @@ fun VlcPlayerScreen(
                         view.player = transportPlayer
                         configureEpisodeNavigationButtons(
                             view, hasPreviousPlayback, hasNextPlayback,
-                            { cancelRemoteSeek(); controlsInteractionRevision++; onPlayPrevious(positionMs) },
-                            { cancelRemoteSeek(); controlsInteractionRevision++; onPlayNext(positionMs) },
+                            { val target = commitRemoteSeek() ?: progressPosition(); cancelRemoteSeek(); controlsInteractionRevision++; onPlayPrevious(target) },
+                            { val target = commitRemoteSeek() ?: progressPosition(); cancelRemoteSeek(); controlsInteractionRevision++; onPlayNext(target) },
+                            onSeekBy = { delta -> controlsInteractionRevision++; seekBy(delta) },
                         )
                         view.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
                         for (id in listOf(
@@ -2071,9 +2095,9 @@ fun VlcPlayerScreen(
                         controlsInteractionRevision++
                     },
                     onClose = {
+                        commitRemoteSeek()
                         cancelRemoteSeek()
                         mediaPlayer?.pause()
-                        onProgress(source, positionMs, "paused")
                         onClose()
                     },
                     onSettings = { openSettings() },

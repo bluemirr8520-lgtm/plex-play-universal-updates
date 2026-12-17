@@ -78,6 +78,7 @@ class MpvPlayer(
     private var durationMs = C.TIME_UNSET
     private var bufferedMs = 0L
     private var pendingStartMs = 0L
+    private var openingStartMs = 0L
     private var nativePaused = true
     private val readiness = MpvPlaybackReadiness()
     private var seekable = false
@@ -293,7 +294,8 @@ class MpvPlayer(
         if (sourceOrigin == null) sourceOrigin = origin
         val scopedHeaders = if (sourceOrigin == origin) requestHeaders else emptyMap()
         MPVLib.setOptionString("http-header-fields", scopedHeaders.entries.joinToString(",") { (key, value) -> "$key: $value".replace("\\", "\\\\").replace(",", "\\,") })
-        MPVLib.setOptionString("start", MpvPlaybackProfile.initialStartOption(pendingStartMs, isServerConverted))
+        openingStartMs = pendingStartMs
+        MPVLib.setOptionString("start", MpvPlaybackProfile.initialStartOption(openingStartMs, isServerConverted))
         // A fresh load retries the configured decoder after an earlier fallback.
         // Avoid reinitializing the old decoder when its setting is already right.
         if (MPVLib.getPropertyString("hwdec") != playbackProfile.hardwareDecoder)
@@ -562,6 +564,11 @@ class MpvPlayer(
                 MPVLib.setPropertyBoolean("sub-visibility", nativeSubtitleVisibility)
                 setText(MPVLib.getPropertyString("sub-text").orEmpty())
                 reconcileNativeEof()
+                // A seek while loadfile was opening cannot be sent to mpv yet.
+                // Apply the last requested position once the original stream loads.
+                deferredOpeningSeek(isServerConverted, openingStartMs, pendingStartMs)?.let { target ->
+                    handleSeek(0, target, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+                }
                 main.removeCallbacks(eofCheck)
                 if (status != Player.STATE_ENDED) main.postDelayed(eofCheck, 1_000)
             }

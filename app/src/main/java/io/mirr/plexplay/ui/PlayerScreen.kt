@@ -1326,12 +1326,29 @@ fun PlayerScreen(
     var rightLongPressSeeking by remember(player) { mutableStateOf(false) }
     val lastHandledRemoteEventSignature = remember(player) { LongArray(1) }
     val remoteSeek = remember(player) { RemoteSeekState() }
+    val remoteSeekAnchor = remember(player) { RemoteSeekAnchor() }
     val remoteSeekInput = remember(player) { RemoteSeekKeyInput() }
     val controllerPlayer = remember(player, remoteSeek) {
         object : androidx.media3.common.ForwardingPlayer(player) {
             override fun getCurrentPosition(): Long = remoteSeek.previewMs ?: super.getCurrentPosition()
             override fun getContentPosition(): Long = remoteSeek.previewMs ?: super.getContentPosition()
         }
+    }
+
+    fun remoteSeekDuration(): Long = player.duration
+            .takeIf { it > 0 && it != C.TIME_UNSET }
+            ?: source.durationMs
+
+    fun progressPosition(): Long = remoteSeekAnchor.base(
+        player.currentPosition, android.os.SystemClock.uptimeMillis(), player.playbackState == Player.STATE_BUFFERING,
+    )
+
+    fun commitRemoteSeek(): Long? {
+        val target = remoteSeek.finish(remoteSeekDuration()) ?: return null
+        remoteSeekAnchor.issued(target, android.os.SystemClock.uptimeMillis())
+        player.seekTo(target)
+        showGestureFeedback("이동 ${formatGestureTime(target)}")
+        return target
     }
 
     fun cancelRemoteSeek(resetInput: Boolean = true) {
@@ -1341,9 +1358,10 @@ fun PlayerScreen(
         rightLongPressSeeking = false
     }
     // Native scrubbing starts on the same arrow press; preserve its repeat cadence.
-    val latestCancelRemoteSeek by rememberUpdatedState({ cancelRemoteSeek(resetInput = false) })
+    val latestCancelRemoteSeek by rememberUpdatedState({ remoteSeekAnchor.clear(); cancelRemoteSeek(resetInput = false) })
 
     fun openPlayerSettings(page: PlayerSettingsPage = PlayerSettingsPage.MAIN) {
+        commitRemoteSeek()
         cancelRemoteSeek()
         playerSettingsPage = page
         playerSettingsVisible = true
@@ -1351,8 +1369,10 @@ fun PlayerScreen(
     }
 
     fun togglePlayPause() {
+        val wasPlaying = player.playWhenReady
+        commitRemoteSeek()
         cancelRemoteSeek()
-        if (player.isPlaying) {
+        if (wasPlaying) {
             player.pause()
             showGestureFeedback("일시정지")
         } else {
@@ -1361,22 +1381,14 @@ fun PlayerScreen(
         }
     }
 
-    fun remoteSeekDuration(): Long = player.duration
-            .takeIf { it > 0 && it != C.TIME_UNSET }
-            ?: source.durationMs
-
-    fun commitRemoteSeek() {
-        val target = remoteSeek.finish(remoteSeekDuration()) ?: return
-        player.seekTo(target)
-        showGestureFeedback("이동 ${formatGestureTime(target)}")
-    }
-
     fun seekByRemote(deltaMs: Long, deferred: Boolean = false) {
+        val now = android.os.SystemClock.uptimeMillis()
+        val position = remoteSeekAnchor.base(player.currentPosition, now, player.playbackState == Player.STATE_BUFFERING)
         val target = if (deferred) {
-            remoteSeek.hold(deltaMs, player.currentPosition, remoteSeekDuration(), android.os.SystemClock.uptimeMillis())
-        } else remoteSeek.step(deltaMs, player.currentPosition, remoteSeekDuration())
+            remoteSeek.hold(deltaMs, position, remoteSeekDuration(), now)
+        } else remoteSeek.step(deltaMs, position, remoteSeekDuration())
         if (target == null) return
-        if (!deferred) commitRemoteSeek()
+        updateRemoteSeekPreview(playerViewHandle, target, formatGestureTime(target))
         showGestureFeedback(
             if (deferred) "이동 ${formatGestureTime(target)}"
             else if (deltaMs >= 0L) "10초 앞으로" else "10초 뒤로",
@@ -1385,7 +1397,7 @@ fun PlayerScreen(
 
     LaunchedEffect(remoteSeek, remoteSeek.isHolding, remoteSeek.revision) {
         if (!remoteSeek.isHolding && remoteSeek.previewMs != null) {
-            delay(RemoteSeekIdleMs)
+            delay(RemoteSeekTapCoalesceMs)
             commitRemoteSeek()
         }
     }
@@ -1420,15 +1432,18 @@ fun PlayerScreen(
             hasPrevious = hasPreviousPlayback,
             hasNext = hasNextPlayback,
             onPrevious = {
+                val position = commitRemoteSeek() ?: progressPosition()
                 cancelRemoteSeek()
-                onPlayPrevious(player.currentPosition.coerceAtLeast(0))
+                onPlayPrevious(position)
                 showGestureFeedback("이전화")
             },
             onNext = {
+                val position = commitRemoteSeek() ?: progressPosition()
                 cancelRemoteSeek()
-                onPlayNext(player.currentPosition.coerceAtLeast(0))
+                onPlayNext(position)
                 showGestureFeedback("다음화")
             },
+            onSeekBy = { delta -> seekByRemote(delta) },
         )
     }
 
@@ -1444,9 +1459,10 @@ fun PlayerScreen(
     }
 
     fun playNextFromRemote() {
+        val position = commitRemoteSeek() ?: progressPosition()
         cancelRemoteSeek()
         if (hasNextPlayback) {
-            onPlayNext(player.currentPosition.coerceAtLeast(0))
+            onPlayNext(position)
             showGestureFeedback("다음화")
         } else {
             showGestureFeedback("다음 영상이 없습니다")
@@ -1484,7 +1500,9 @@ fun PlayerScreen(
             AndroidKeyEvent.KEYCODE_MEDIA_PREVIOUS, AndroidKeyEvent.KEYCODE_CHANNEL_DOWN,
         )
         if (heldDirectionReleased || mediaSeekReleased) {
-            commitRemoteSeek()
+            // A short media-button release must leave its target available for
+            // another quick press; only held seeking commits on key-up.
+            if (remoteSeek.isHolding) commitRemoteSeek()
             leftLongPressSeeking = false
             rightLongPressSeeking = false
             lastHandledRemoteEventSignature[0] = eventSignature
@@ -1575,6 +1593,7 @@ fun PlayerScreen(
 
             AndroidKeyEvent.KEYCODE_MEDIA_PLAY -> {
                 if (isDown && nativeEvent.repeatCount == 0) {
+                    commitRemoteSeek()
                     cancelRemoteSeek()
                     player.play()
                     showGestureFeedback("재생")
@@ -1583,6 +1602,7 @@ fun PlayerScreen(
             }
             AndroidKeyEvent.KEYCODE_MEDIA_PAUSE -> {
                 if (isDown && nativeEvent.repeatCount == 0) {
+                    commitRemoteSeek()
                     cancelRemoteSeek()
                     player.pause()
                     showGestureFeedback("일시정지")
@@ -1612,8 +1632,9 @@ fun PlayerScreen(
             AndroidKeyEvent.KEYCODE_CHANNEL_DOWN,
             -> {
                 if (isDown && nativeEvent.repeatCount == 0 && hasPreviousPlayback) {
+                    val position = commitRemoteSeek() ?: progressPosition()
                     cancelRemoteSeek()
-                    onPlayPrevious(player.currentPosition.coerceAtLeast(0))
+                    onPlayPrevious(position)
                     showGestureFeedback("이전화")
                 } else if (isDown) {
                     seekByRemote(-10_000L, deferred = nativeEvent.repeatCount > 0)
@@ -1682,13 +1703,9 @@ fun PlayerScreen(
             }
             AndroidKeyEvent.KEYCODE_MEDIA_STOP -> {
                 if (isDown && nativeEvent.repeatCount == 0) {
+                    commitRemoteSeek()
                     cancelRemoteSeek()
                     player.pause()
-                    onProgress(
-                        source,
-                        player.currentPosition.coerceAtLeast(0),
-                        "stopped",
-                    )
                     onClose()
                 }
                 true
@@ -1730,9 +1747,9 @@ fun PlayerScreen(
         if (playerSettingsVisible) {
             closeOrStepBackPlayerSettings()
         } else {
+            commitRemoteSeek()
             cancelRemoteSeek()
             player.pause()
-            onProgress(source, player.currentPosition.coerceAtLeast(0), "paused")
             onClose()
         }
     }
@@ -1751,14 +1768,6 @@ fun PlayerScreen(
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         insetsController?.hide(WindowInsetsCompat.Type.systemBars())
         val fallbackListener = object : Player.Listener {
-            override fun onPositionDiscontinuity(
-                oldPosition: Player.PositionInfo,
-                newPosition: Player.PositionInfo,
-                reason: Int,
-            ) {
-                if (reason == Player.DISCONTINUITY_REASON_SEEK && remoteSeek.previewMs != null) cancelRemoteSeek()
-            }
-
             override fun onTracksChanged(tracks: Tracks) {
                 playerSubtitleText = ""
                 useNativeSubtitleRenderer = false
@@ -1788,8 +1797,8 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val position = remoteSeek.previewMs ?: progressPosition()
                 cancelRemoteSeek()
-                val position = player.currentPosition.coerceAtLeast(0)
                 if (
                     error.isRetryableConnectionFailure() &&
                     playbackReconnectAttempts < MaxPlaybackReconnectAttempts
@@ -1836,7 +1845,7 @@ fun PlayerScreen(
                 onFailure = { step, error -> android.util.Log.w("PlexPlayUniversal", "Player cleanup: $step", error) },
                 "listener" to { player.removeListener(fallbackListener) },
                 "progress" to {
-                    if (!completionHandled) onProgress(source, player.currentPosition.coerceAtLeast(0), "stopped")
+                    if (!completionHandled) onProgress(source, progressPosition(), "stopped")
                 },
                 "detach" to { playerViewHandle?.player = null },
                 "release" to { player.release() },
@@ -1920,8 +1929,8 @@ fun PlayerScreen(
             delay(10_000)
             onProgress(
                 source,
-                player.currentPosition.coerceAtLeast(0),
-                if (player.isPlaying) "playing" else "paused",
+                progressPosition(),
+                if (player.playWhenReady) "playing" else "paused",
             )
         }
     }
@@ -2128,6 +2137,7 @@ fun PlayerScreen(
 
                 detectDragGestures(
                     onDragStart = { offset ->
+                        remoteSeekAnchor.clear()
                         cancelRemoteSeek()
                         startX = offset.x
                         startY = offset.y
@@ -2165,7 +2175,7 @@ fun PlayerScreen(
                             onProgress(
                                 source,
                                 seekTargetMs,
-                                if (player.isPlaying) "playing" else "paused",
+                                if (player.playWhenReady) "playing" else "paused",
                             )
                         }
                         if (
@@ -2433,9 +2443,9 @@ fun PlayerScreen(
                     playerViewHandle?.showController()
                 },
                 onClose = {
+                    commitRemoteSeek()
                     cancelRemoteSeek()
                     player.pause()
-                    onProgress(source, player.currentPosition.coerceAtLeast(0), "paused")
                     onClose()
                 },
                 onSettings = { openPlayerSettings() },
@@ -4837,6 +4847,7 @@ internal fun configureEpisodeNavigationButtons(
     hasNext: Boolean,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
+    onSeekBy: ((Long) -> Unit)? = null,
 ) {
     val previous =
         playerView.findViewById<View>(androidx.media3.ui.R.id.exo_prev)
@@ -4862,6 +4873,7 @@ internal fun configureEpisodeNavigationButtons(
     }
     rewind?.apply {
         isFocusable = true
+        if (onSeekBy != null) setOnClickListener { onSeekBy(-RemoteSeekStepMs) }
         contentDescription = "10초 뒤로"
         nextFocusLeftId = if (hasPrevious) {
             androidx.media3.ui.R.id.exo_prev
@@ -4878,6 +4890,7 @@ internal fun configureEpisodeNavigationButtons(
     }
     fastForward?.apply {
         isFocusable = true
+        if (onSeekBy != null) setOnClickListener { onSeekBy(RemoteSeekStepMs) }
         contentDescription = "10초 앞으로"
         nextFocusLeftId = androidx.media3.ui.R.id.exo_play_pause
         nextFocusRightId = if (hasNext) {
